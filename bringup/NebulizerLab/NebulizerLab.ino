@@ -69,6 +69,7 @@ static const uint8_t PWM_BITS = 10;
 static const float RPULL = 10000.0f;       // thermistor pull-up to 3V3 (R37,R39,R40,R43,R44,R45)
 static float thermBeta = 3950.0f, thermR0 = 10000.0f;   // NTC 10k/B3950 assumed; change with TH command
 
+static const uint8_t FLOW_STOP_CMD[2] = {0x3F, 0xF9};   // stop continuous measurement (the sensor NACKs a start while it is already measuring, e.g. after a board reboot)
 static const uint8_t FLOW_START_CMD[2] = {0x36, 0x08};  // 0x3608 water, 0x3616 isopropanol
 static const float FLOW_SCALE = 500.0f, FLOW_TEMP_SCALE = 200.0f;
 static const float P_MIN = 0.0f, P_MAX = 150.0f;         // SSC 0..150 psi gauge, 10-90% of 14 bit
@@ -101,6 +102,9 @@ static Heater H[NHEAT] = {
 };
 static uint32_t lastPing = 0, lastCtl = 0, ctlMaxMs = 0;
 static bool fuseInhibit = false;
+static bool fuseHiZ = false;       // FUSE_EN released (FUSE,2)
+static bool fuseKeepMotor = false;   // FUSE,1 (cut/reset) leaves the motor running; set on a cut, cleared once PG is high again. While set the fuse watchdog does not shut the motor down
+static bool fuseBad = false;       // e-fuse PG stayed low while enabled: heaters are held off and the fuse is auto-reset (see fuseWatch)
 
 static void applyPwm(Heater &h) {
   uint32_t maxv = (1u << PWM_BITS) - 1;
@@ -110,6 +114,7 @@ static void applyPwm(Heater &h) {
 static void setMode(int i, int m) {
   Heater &h = H[i];
   if (m != 0 && (h.trip == 1 || h.trip == 2)) return;     // latched trips need an explicit clear
+  if (m != 0 && fuseBad) return;                          // no heater may switch into a rail that is not up
   if (h.trip == 3) h.trip = 0;
   if (m == 2 && h.mode != 2) { h.iTerm = 0; h.dFilt = 0; h.lastT = h.T; }
   h.mode = m;
@@ -143,28 +148,37 @@ struct Motor {
   int stl = 0;              // STL_MODE: 0 torque count (low), 1 stall threshold (high), 2 learning (Hi-Z)
   float target = 0;         // requested STEP frequency, Hz
   float cur = 0;            // actual (ramped) STEP frequency, Hz
-  float accel = 2000;       // Hz per second
+  float accel = 20000;      // Hz per second (6000 rpm/s at 200 steps x1)
   uint32_t realHz = 0;
   bool stepAttached = false;
 } M;
 static void motorApplyPins() {
   pinMode(PIN_M_SLEEP, OUTPUT); digitalWrite(PIN_M_SLEEP, M.sleepHi ? HIGH : LOW);
-  if (M.en == 2) pinMode(PIN_M_EN, INPUT); else { pinMode(PIN_M_EN, OUTPUT); digitalWrite(PIN_M_EN, M.en ? HIGH : LOW); }
+  if (M.en == 2 && (!fuseBad || fuseKeepMotor)) pinMode(PIN_M_EN, INPUT); else { pinMode(PIN_M_EN, OUTPUT); digitalWrite(PIN_M_EN, (M.en && (!fuseBad || fuseKeepMotor)) ? HIGH : LOW); }   // never energize the motor while the e-fuse rail is not up
   pinMode(PIN_M_DIR, OUTPUT); digitalWrite(PIN_M_DIR, M.dir ? HIGH : LOW);
   if (M.stl == 2) pinMode(PIN_M_STLMODE, INPUT); else { pinMode(PIN_M_STLMODE, OUTPUT); digitalWrite(PIN_M_STLMODE, M.stl ? HIGH : LOW); }
   if (M.stlDis) { pinMode(PIN_M_STLREP, OUTPUT); digitalWrite(PIN_M_STLREP, LOW); } else pinMode(PIN_M_STLREP, INPUT);
 }
 static void motorStepOut(float hz) {                 // STEP = 50 % square wave via LEDC (8 bit)
-  if (hz < 1) {
+  if (hz < 5) {                                       // below LEDC range: no STEP pulses
     if (M.stepAttached) { ledcDetach(PIN_M_STEP); M.stepAttached = false; }
     pinMode(PIN_M_STEP, OUTPUT); digitalWrite(PIN_M_STEP, LOW); M.realHz = 0; return;
   }
+  // LEDC divider is limited (clk 80 MHz / (1024 * 2^res)): 8 bit cannot go below ~305 Hz, which silently killed slow STEP rates
+  // (attach failed, then every later change was ignored). Pick the resolution per band: 14 bit 5 Hz..4.8 kHz, 10 bit to 78 kHz, 8 bit above.
   uint32_t f = (uint32_t)(hz > 100000 ? 100000 : hz);
-  if (!M.stepAttached) { ledcAttach(PIN_M_STEP, f, 8); M.stepAttached = true; } else ledcChangeFrequency(PIN_M_STEP, f, 8);
-  ledcWrite(PIN_M_STEP, 128);
+  uint8_t res = f <= 4000 ? 14 : (f <= 60000 ? 10 : 8);
+  if (!M.stepAttached) {
+    if (!ledcAttach(PIN_M_STEP, f, res)) { pinMode(PIN_M_STEP, OUTPUT); digitalWrite(PIN_M_STEP, LOW); M.realHz = 0; return; }
+    M.stepAttached = true;
+  } else if (ledcChangeFrequency(PIN_M_STEP, f, res) == 0) {
+    ledcDetach(PIN_M_STEP); M.stepAttached = false; pinMode(PIN_M_STEP, OUTPUT); digitalWrite(PIN_M_STEP, LOW); M.realHz = 0; return;
+  }
+  ledcWrite(PIN_M_STEP, 1u << (res - 1));              // 50 % duty
   M.realHz = ledcReadFreq(PIN_M_STEP);
 }
 static void motorStop() { M.target = 0; M.cur = 0; motorStepOut(0); }
+static void motorSafeOff() { motorStop(); M.en = 0; M.sleepHi = 0; motorApplyPins(); }   // driver disabled + asleep: no load on the 24 V buck during an e-fuse start
 static void motorTick(float dt, bool deadman) {
   if (deadman && (M.target > 0 || M.cur > 0)) motorStop();
   if (M.cur == M.target) return;
@@ -188,6 +202,21 @@ static void busInit(int b) {
   w.begin(BUS_SDA[b], BUS_SCL[b], i2cHz);
   w.setTimeOut(50);
 }
+// Free a bus where a slave holds SDA low (interrupted transaction): clock SCL up to 9 times, then issue a STOP, then re-init the peripheral.
+static void busRecover(int b) {
+  busRef(b).end();
+  const int sda = BUS_SDA[b], scl = BUS_SCL[b];
+  pinMode(sda, INPUT); pinMode(scl, INPUT);
+  for (int i = 0; i < 9 && !digitalRead(sda); i++) {
+    pinMode(scl, OUTPUT); digitalWrite(scl, LOW); delayMicroseconds(6);
+    pinMode(scl, INPUT); delayMicroseconds(6);
+  }
+  pinMode(sda, OUTPUT); digitalWrite(sda, LOW); delayMicroseconds(6);      // STOP: SDA rises while SCL is high
+  pinMode(scl, INPUT); delayMicroseconds(6);
+  pinMode(sda, INPUT); delayMicroseconds(6);
+  busInit(b);
+}
+static uint32_t i2cRecoveries[2] = {0, 0};
 static uint8_t crc8(const uint8_t *d, int n) {
   uint8_t crc = 0xFF;
   for (int i = 0; i < n; i++) {
@@ -318,7 +347,10 @@ static void canHandleCmd(const char *s) {            // "CANT,123,DEADBEEF"
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 static void fuseSet(int v) {
-  fuseInhibit = (v == 1);                            // 1 = cut power (FUSE_EN low), 0 = power on (FUSE_EN driven high)
+  fuseInhibit = (v == 1);                            // 1 = cut power (FUSE_EN low), 0 = power on (FUSE_EN driven high), 2 = release the pin (Hi-Z: only the R10/R12 divider sets EN/UVLO)
+  fuseHiZ = (v == 2);
+  if (v == 1) { for (int i = 0; i < NHEAT; i++) setMode(i, 0); fuseKeepMotor = true; }   // cutting power: heaters off; the motor is left as it is (test mode, cleared when PG is high again)
+  if (v == 2) { pinMode(PIN_FUSE_EN, INPUT); return; }
   pinMode(PIN_FUSE_EN, OUTPUT); digitalWrite(PIN_FUSE_EN, fuseInhibit ? LOW : HIGH);
 }
 static void heaterFreq(int i, float hz) {
@@ -391,6 +423,30 @@ static void handleSerial() {
 
 // ---------------------------------------------------------------- control loop (10 Hz)
 static bool inTick = false;
+// E-fuse watchdog. If PG stays low while FUSE_EN is driven high, the rail is not up: switch every heater off (a heater FET switching into the
+// soft-starting rail pulls it back down and the fuse can never start, see the 23 Nov log), then pulse EN low 0.4 s (below the 0.42 V shutdown
+// threshold, which clears a latched fault) and drive it high again. Retries every 5 s (first 5 tries), then every 30 s. Cleared as soon as PG is high.
+static uint32_t fuseRetryCount = 0;
+static void fuseWatch(uint32_t now) {
+  static uint32_t lowSince = 0, nextRetry = 0, pulseEnd = 0; static uint8_t tries = 0;
+  if (fuseInhibit || fuseHiZ) { lowSince = 0; pulseEnd = 0; nextRetry = 0; fuseBad = false; tries = 0; return; }
+  if (pulseEnd) {
+    if ((int32_t)(now - pulseEnd) >= 0) { digitalWrite(PIN_FUSE_EN, HIGH); pulseEnd = 0; lowSince = now; nextRetry = now + (tries < 5 ? 5000 : 30000); }
+    return;
+  }
+  if (digitalRead(PIN_FUSE_PG)) { lowSince = 0; nextRetry = 0; fuseBad = false; tries = 0; fuseKeepMotor = false; return; }
+  if (!lowSince) lowSince = now;
+  if (now - lowSince < 400) return;                    // PG needs a moment to rise after a normal start
+  if (!fuseBad && !fuseKeepMotor) motorSafeOff();
+  fuseBad = true;
+  for (int i = 0; i < NHEAT; i++) if (H[i].mode) setMode(i, 0);
+  if (!nextRetry) nextRetry = now + 1000;
+  if ((int32_t)(now - nextRetry) >= 0) {
+    if (!fuseKeepMotor) motorSafeOff();
+    pinMode(PIN_FUSE_EN, OUTPUT); digitalWrite(PIN_FUSE_EN, LOW);
+    pulseEnd = now + 400; tries++; fuseRetryCount++;
+  }
+}
 static void controlTick() {
   uint32_t now = millis();
   if (inTick || now - lastCtl < ctlMs) return;
@@ -398,6 +454,7 @@ static void controlTick() {
   float dt = lastCtl ? (now - lastCtl) / 1000.0f : ctlMs / 1000.0f;
   if (lastCtl && now - lastCtl > ctlMaxMs) ctlMaxMs = now - lastCtl;
   lastCtl = now; ctlN++;
+  fuseWatch(now);
 
   bool anyOn = false;
   for (auto &h : H) if (h.mode) anyOn = true;
@@ -419,23 +476,33 @@ static void controlTick() {
       h.tvalid = true;
     } else { h.tvalid = false; }
 
+    // Control temperature. The air tank (extra1, index 2) has a second thermistor on extra2 (index 3):
+    // it regulates and over-temp-trips on the HOTTER of the two, so the tank cannot run away at either sensor.
+    // If only one of the two reads, that one is used; if neither does, it is a sensor fault.
+    float Tc = h.T; bool cok = h.tok;
+    if (i == 2) {
+      const Heater &x = H[3];                            // index 3 is updated one tick later: uses its previous (20 ms old) reading
+      bool xok = x.tok && x.tvalid;
+      if (xok && (!cok || x.T > Tc)) { Tc = x.T; cok = true; }
+    }
+
     if (deadman && h.mode) { h.mode = 0; h.trip = 3; }
-    if (h.tok && h.T > h.maxT && h.mode) { h.mode = 0; h.trip = 1; }
-    if (h.mode == 2 && !h.tok) { h.mode = 0; h.trip = 2; }
+    if (cok && Tc > h.maxT && h.mode) { h.mode = 0; h.trip = 1; }
+    if (h.mode == 2 && !cok) { h.mode = 0; h.trip = 2; }
 
     float out = 0;
     if (h.mode == 1) {
       out = h.man; h.p = h.i = h.d = 0;
     } else if (h.mode == 2) {
-      float err = h.sp - h.T;
+      float err = h.sp - Tc;
       h.p = h.kp * err;
       h.iTerm = clampf(h.iTerm + h.ki * err * dt, 0, h.maxDuty);   // clamped integrator = anti-windup
-      float dm = (h.T - h.lastT) / dt;
+      float dm = (Tc - h.lastT) / dt;
       h.dFilt += (1.0f - expf(-dt / 0.28f)) * (dm - h.dFilt);                            // derivative on measurement, filtered
       h.d = -h.kd * h.dFilt;
       h.i = h.iTerm;
       out = h.p + h.i + h.d;
-      h.lastT = h.T;
+      h.lastT = Tc;
     } else { h.p = h.i = h.d = 0; }
     h.duty = clampf(out, 0, h.maxDuty);
     if (h.mode == 0) h.duty = 0;
@@ -517,7 +584,8 @@ static bool probeADS7828(TwoWire &w, uint8_t a, Reading &r) {
 static bool probeFlow(TwoWire &w, uint8_t a, Reading &r) {
   uint8_t d[9];
   if (!flowRunning) {                                           // (re)start after plug-in
-    if (!writeCmd(w, a, FLOW_START_CMD, 2)) return false;
+    writeCmd(w, a, FLOW_STOP_CMD, 2); waitMs(5);                // ignore the result: harmless if it was not measuring
+    if (!writeCmd(w, a, FLOW_START_CMD, 2)) { r.note = "start NACK"; return false; }
     waitMs(50);
     flowRunning = true;
   }
@@ -573,7 +641,7 @@ static void cacheUpdate(const Reading *rd, const bool *okd, const bool *live);
 static bool otaPending = false; static uint32_t buildId = 0; static int otaStateRaw = -1; static int runningSlot();
 static void cycle() {
   uint32_t t0 = millis();
-  static bool devOk[NDEV] = {}; static uint32_t smp[NDEV] = {};
+  static bool devOk[NDEV] = {}; static uint32_t smp[NDEV] = {}; static uint8_t fails[NDEV] = {};
   bool live[NDEV]; int liveCount[2] = {0, 0};
   for (int i = 0; i < NDEV; i++) {
     TwoWire &w = busRef(DEVS[i].bus);
@@ -599,6 +667,7 @@ static void cycle() {
     pinMode(BUS_SDA[b], INPUT); pinMode(BUS_SCL[b], INPUT);
     stuck[b] = !digitalRead(BUS_SDA[b]) || !digitalRead(BUS_SCL[b]);
     busInit(b);
+    if (stuck[b]) { busRecover(b); i2cRecoveries[b]++; }
   }
 
   Reading rd[NDEV]; bool okd[NDEV];
@@ -619,13 +688,22 @@ static void cycle() {
       okd[i] = DEVS[i].probe(busRef(DEVS[i].bus), DEVS[i].addr, rd[i]);
       g_pre = 0;
       devOk[i] = okd[i]; if (okd[i]) smp[i]++;
+      if (okd[i]) fails[i] = 0;
+      else if (live[i] || DEVS[i].probe == probeFlow) {   // escalating recovery for a device that answers its address but keeps failing (absent devices are ignored)
+        fails[i]++;
+        if (DEVS[i].probe == probeFlow) flowRunning = false;                         // re-run stop + start
+        if (fails[i] == 3 || fails[i] % 10 == 0) {
+          if (DEVS[i].probe == probeFlow) { busRef(DEVS[i].bus).beginTransmission(0x00); busRef(DEVS[i].bus).write(0x06); busRef(DEVS[i].bus).endTransmission(); waitMs(30); }   // general-call soft reset
+          busRecover(DEVS[i].bus); i2cRecoveries[DEVS[i].bus]++;
+        }
+      }
       if (!okd[i] && live[i]) { TwoWire &w = busRef(DEVS[i].bus); w.beginTransmission(DEVS[i].addr); live[i] = (w.endTransmission() == 0); }
       controlTick(); canPoll(); canTelemTick();
     }
 
   cacheUpdate(rd, okd, live);
   ol = 0;
-  ap("{\"t\":%lu,\"stuck\":[%s,%s],\"devs\":[", (unsigned long)millis(), stuck[0] ? "true" : "false", stuck[1] ? "true" : "false");
+  ap("{\"t\":%lu,\"i2c_rec\":[%lu,%lu],\"stuck\":[%s,%s],\"devs\":[", (unsigned long)millis(), (unsigned long)i2cRecoveries[0], (unsigned long)i2cRecoveries[1], stuck[0] ? "true" : "false", stuck[1] ? "true" : "false");
   for (int i = 0; i < NDEV; i++) {
     const Dev &d = DEVS[i]; Reading &r = rd[i]; bool ok = okd[i];
     ap("%s{\"bus\":%d,\"addr\":%d,\"ref\":\"%s\",\"name\":\"%s\",\"live\":%s,\"ok\":%s,\"note\":\"%s\",\"vals\":[",
@@ -683,9 +761,9 @@ static void cycle() {
   ap("],\"therm\":[");
   for (int i = 0; i < 6; i++) ap("%s%lu", i ? "," : "", (unsigned long)thermOk[i]);
   ap("]}");
-  ap(",\"sys\":{\"i2c_khz\":%lu,\"telem_ms\":%lu,\"ctl_ms\":%lu,\"rst\":%d,\"inhibit\":%d,\"heap\":%u,\"ctl_max_ms\":%lu,\"cycle_ms\":%lu,\"beta\":%.0f,\"r0\":%.0f,\"deadman_ms\":%lu,\"ctl_src\":\"%s\",\"can_ms\":%lu,\"fw\":\"%s\",\"slot\":%d,\"ota_pend\":%d,\"ota_state\":%d,\"build\":%lu,\"boot\":[%u,%u,%u,%u],\"boots\":%u,\"stage\":%lu,\"cyc\":%lu}}\n",
+  ap(",\"sys\":{\"i2c_khz\":%lu,\"telem_ms\":%lu,\"ctl_ms\":%lu,\"rst\":%d,\"inhibit\":%d,\"heap\":%u,\"ctl_max_ms\":%lu,\"cycle_ms\":%lu,\"beta\":%.0f,\"r0\":%.0f,\"deadman_ms\":%lu,\"ctl_src\":\"%s\",\"can_ms\":%lu,\"fw\":\"%s\",\"slot\":%d,\"ota_pend\":%d,\"ota_state\":%d,\"build\":%lu,\"boot\":[%u,%u,%u,%u],\"boots\":%u,\"stage\":%lu,\"cyc\":%lu,\"fuse_bad\":%d,\"fuse_retry\":%lu}}\n",
      (unsigned long)(i2cHz / 1000), (unsigned long)telemMs, (unsigned long)ctlMs, (int)esp_reset_reason(), fuseInhibit ? 1 : 0, (unsigned)ESP.getFreeHeap(), (unsigned long)ctlMaxMs, (unsigned long)lastCycleMs,
-     thermBeta, thermR0, (unsigned long)DEADMAN_MS, usbActive() ? "usb" : (millis() - lastPing < DEADMAN_MS ? "can" : "none"), (unsigned long)canPeriod, FW_TAG, runningSlot(), otaPending ? 1 : 0, otaStateRaw, (unsigned long)buildId, rtcReasons[0], rtcReasons[1], rtcReasons[2], rtcReasons[3], rtcBoots, (unsigned long)rtcStage, (unsigned long)rtcCycles);
+     thermBeta, thermR0, (unsigned long)DEADMAN_MS, usbActive() ? "usb" : (millis() - lastPing < DEADMAN_MS ? "can" : "none"), (unsigned long)canPeriod, FW_TAG, runningSlot(), otaPending ? 1 : 0, otaStateRaw, (unsigned long)buildId, rtcReasons[0], rtcReasons[1], rtcReasons[2], rtcReasons[3], rtcBoots, (unsigned long)rtcStage, (unsigned long)rtcCycles, fuseBad ? 1 : 0, (unsigned long)fuseRetryCount);
   Serial.write('\n');                                // resync marker if the previous line was cut short
   Serial.write((const uint8_t *)ob, ol);
   ctlMaxMs = 0;
@@ -797,7 +875,7 @@ static void canOnFrame(const twai_message_t &m) {
   switch (op) {
     case nc::OP_PING: break;
     case nc::OP_CLEAR_ALL: for (auto &h : H) if (h.trip) h.trip = 0; break;
-    case nc::OP_FUSE: if (n < 2) { st = nc::ST_BAD_ARG; break; } fuseSet(a[1] ? 1 : 0); break;
+    case nc::OP_FUSE: if (n < 2) { st = nc::ST_BAD_ARG; break; } fuseSet(a[1] > 2 ? 1 : a[1]); break;
     case nc::OP_H_MODE: if (!needCh(3) || a[2] > 2) { st = nc::ST_BAD_ARG; break; }
       setMode(ch, a[2]); if (H[ch].mode != a[2]) st = nc::ST_REJECTED; break;           // latched trip: clear it first
     case nc::OP_H_DUTY: if (!needCh(4)) { st = nc::ST_BAD_ARG; break; } H[ch].man = clampf(nc::get16(a + 2) / 100.0f, 0, 100); break;

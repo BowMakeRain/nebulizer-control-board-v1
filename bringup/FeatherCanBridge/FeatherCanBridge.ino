@@ -3,7 +3,7 @@
 
   * Decodes every telemetry frame from the Nebulizer board (500 kbit/s) and keeps the latest values.
   * USB serial (115200) commands are sent to the board over CAN. Same grammar as the board's own USB commands:
-      PING | OFF | CA | FUSE,<0|1> | M,<ch>,<0|1|2> | D,<ch>,<duty%> | S,<ch>,<C> | G,<ch>,<kp>,<ki>,<kd> | F,<ch>,<Hz>
+      PING | OFF | CA | FUSE,<0 on|1 cut|2 Hi-Z> | M,<ch>,<0|1|2> | D,<ch>,<duty%> | S,<ch>,<C> | G,<ch>,<kp>,<ki>,<kd> | F,<ch>,<Hz>
       X,<ch>,<maxduty%>,<maxC> | C,<ch> | SOL,<0|1> | MS,<stepHz> | MA,<Hz/s> | MP,<0|1> | ME,<0|1|2> | MD,<0|1> | ML,<0|1|2>
       MR,<0|1> | MC | TH,<beta>,<r0> | RATE,<ms>
   * Feather-only commands:
@@ -175,7 +175,7 @@ static void handleCmd(char *s) {
   if (sscanf(s, "JSON,%d", &v) == 1) { jsonMs = v < 0 ? 0 : v; return; }
   if (sscanf(s, "STREAM,%d", &v) == 1) { streamMs = v < 0 ? 0 : v; return; }
   if (sscanf(s, "RAW,%d", &v) == 1) { rawOn = v; return; }
-  if (sscanf(s, "FUSE,%d", &v) == 1) { sendCmd(OP_FUSE, v ? 1 : 0, 0, 0, 0, 0, 0, 0, 2); return; }
+  if (sscanf(s, "FUSE,%d", &v) == 1) { sendCmd(OP_FUSE, v == 2 ? 2 : (v ? 1 : 0), 0, 0, 0, 0, 0, 0, 2); return; }
   if (sscanf(s, "M,%d,%d", &i, &m) == 2) { sendCmd(OP_H_MODE, i, m, 0, 0, 0, 0, 0, 3); return; }
   if (sscanf(s, "D,%d,%f", &i, &a) == 2) { x[0] = i; put16(x + 1, (uint16_t)constrain(lroundf(a * 100), 0L, 10000L)); sendCmdBuf(OP_H_DUTY, x, 3); return; }
   if (sscanf(s, "S,%d,%f", &i, &a) == 2) { x[0] = i; put16(x + 1, (uint16_t)(int16_t)constrain(lroundf(a * 100), -2000L, 15000L)); sendCmdBuf(OP_H_SP, x, 3); return; }

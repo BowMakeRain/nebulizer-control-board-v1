@@ -25,13 +25,14 @@ CFG = a.cfgfile or os.path.join(os.path.dirname(os.path.abspath(a.html)), "confi
 
 N = r"-?[0-9]+(?:\.[0-9]+)?"
 CMD_RE = re.compile(
-    r"^(PING|OFF|CA|FUSE,[01]|H,[0-5],[01]|M,[0-5],[0-2]|C,[0-5]|TH,{n},{n}|[DSF],[0-5],{n}|"
+    r"^(PING|OFF|CA|FUSE,[012]|H,[0-5],[01]|M,[0-5],[0-2]|C,[0-5]|TH,{n},{n}|[DSF],[0-5],{n}|"
     r"CT,[0-9]{{1,4}}|I2C,[0-9]{{2,4}}|TR,[0-9]{{1,4}}|SOL,[01]|MR,[01]|MP,[01]|ME,[0-2]|MD,[01]|ML,[0-2]|MS,{n}|MA,{n}|MC|G,[0-5],{n},{n},{n}|X,[0-5],{n},{n}|CAN,[0-9]{{1,4}}(?:,[0-2])?|CANT,[0-9A-Fa-f]{{1,3}},[0-9A-Fa-f]{{0,16}})$".format(n=N))
 BRIDGE_RE = re.compile(r"^(ARM,[01]|LOG,start|LOG,stop)$")
 
 ser = None
 state = {"armed": False}
 SHADOW = {}   # values the board does not send over CAN (PID gains etc.): remembered from the commands this bridge forwarded
+last_up = [None]   # last board uptime seen, to detect a board reboot
 
 DEVS = [(0,0x28,"U14","Pressure sensor 0"),(0,0x40,"U9","INA740 REG heater"),(0,0x41,"U12","INA740 NOZZLE heater"),(0,0x44,"U4","SHT45 temp/RH"),
         (0,0x45,"U16","INA740 EXTRA heater 4"),(0,0x48,"U11","ADS7828 ADC mux"),(0,0x50,"U5","24AA02UID EEPROM"),(1,0x08,"J6","Flow sensor"),
@@ -44,13 +45,36 @@ HKEYS = ["reg", "nozzle", "extra1", "extra2", "extra3", "extra4"]
 def shadow_track(cmd):
     try:
         f = cmd.split(",")
-        if f[0] in ("D", "G", "X", "F") and len(f) >= 3:
+        if f[0] in ("D", "G", "X", "F", "S") and len(f) >= 3:
             i = int(f[1]); h = SHADOW.setdefault(i, {})
             if f[0] == "D": h["man"] = float(f[2])
+            elif f[0] == "S": h["sp"] = float(f[2])
             elif f[0] == "G": h["kp"], h["ki"], h["kd"] = float(f[2]), float(f[3]), float(f[4])
             elif f[0] == "X": h["md"], h["mt"] = float(f[2]), float(f[3])
             elif f[0] == "F": h["hz"] = float(f[2])
     except (ValueError, IndexError): pass
+
+
+def resync_after_restart():
+    """The board forgets everything but its firmware defaults (max duty 30 %, kp 3 ...) when it reboots, and CAN telemetry does not
+    report those limits back. Re-send the last values the GUI sent so the limits shown in the GUI are the ones the board enforces.
+    Heater modes are NOT restored: heaters stay OFF after a reboot."""
+    time.sleep(1.5)                                    # let the board finish booting
+    for attempt in range(2):                           # second pass in case a command was dropped while the board was still starting
+        for i, h in sorted(SHADOW.items()):
+            cmds = []
+            if "sp" in h: cmds.append(f"S,{i},{h['sp']:g}")
+            if all(k in h for k in ("kp", "ki", "kd")): cmds.append(f"G,{i},{h['kp']:g},{h['ki']:g},{h['kd']:g}")
+            if "hz" in h: cmds.append(f"F,{i},{h['hz']:g}")
+            if "md" in h and "mt" in h: cmds.append(f"X,{i},{h['md']:g},{h['mt']:g}")
+            if "man" in h: cmds.append(f"D,{i},{h['man']:g}")
+            for c in cmds:
+                if ser is None: return
+                try: ser.write((c + "\n").encode())
+                except Exception: return
+                time.sleep(0.05)
+        if attempt == 0: time.sleep(2)
+    print("board restarted: re-sent heater limits/PID/setpoint from the last GUI values", flush=True)
 
 
 def can_to_board(c):
@@ -184,6 +208,12 @@ def reader():
                         if m.get("can") != 1: continue
                         try: m = can_to_board(m)
                         except Exception as e: print("can decode error:", e, flush=True); continue
+                    t_up = m.get("t")                  # board uptime (ms); it going backwards means the board rebooted
+                    if isinstance(t_up, (int, float)):
+                        if last_up[0] is not None and t_up + 1000 < last_up[0] and SHADOW:
+                            print(f"board restarted (uptime {last_up[0]} -> {t_up} ms)", flush=True)
+                            threading.Thread(target=resync_after_restart, daemon=True).start()
+                        last_up[0] = t_up
                     if logger.on:
                         try: logger.write(flatten(m))
                         except Exception as e: print("log error:", e, flush=True)
@@ -205,7 +235,9 @@ def keepalive():
             try: ser.write(b"JSON,100\n")
             except Exception: pass
         with lock: viewers = len(subs)
-        if state["armed"] and viewers and ser is not None:
+        try: motor_run = (json.loads(latest["line"]).get("mot") or {}).get("target_hz", 0) > 0   # a running motor also needs the keepalive (else the 3 s dead-man stops it)
+        except Exception: motor_run = False
+        if (state["armed"] or motor_run) and viewers and ser is not None:
             try: ser.write(b"PING\n")
             except Exception: pass
         elif state["armed"] and not viewers:

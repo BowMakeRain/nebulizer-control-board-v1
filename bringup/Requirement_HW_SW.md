@@ -53,8 +53,10 @@ The netlist and firmware use generic names for the spare heater channels. After 
 | `nozzle` (`NOZZLE_HEATER_TRIG$`, `NOZZLE_THERM`) | `U20` / `U12` | **Nozzle heater** and its thermistor |
 | `extra1` (`EXTRA_HEATER_TRIG1$`, `EXTRA_THERM1`) | `U22` / `U15` | **Tank heater**; `EXTRA_THERM1` is **tank thermistor 1** |
 | `extra2` (`EXTRA_HEATER_TRIG2$`, `EXTRA_THERM2`) | `U19` / `U10` | **No heater fitted**; `EXTRA_THERM2` is **tank thermistor 2** (same tank heater as above) |
-| `extra3` (`EXTRA_HEATER_TRIG3$`, `EXTRA_THERM3`) | `U21` / `U13` | **Air Heater 1** (no thermistor connected yet) |
-| `extra4` (`EXTRA_HEATER_TRIG4$`, `EXTRA_THERM4`) | `U23` / `U16` | **Air Heater 2** (no thermistor connected yet) |
+| `extra3` (`EXTRA_HEATER_TRIG3$`) | `U21` / `U13` | **Air Heater 1** |
+| `EXTRA_THERM3` | – | **Air heater thermistor** (the thermistor for the air heaters, Air Heater 1 and 2) |
+| `extra4` (`EXTRA_HEATER_TRIG4$`) | `U23` / `U16` | **Air Heater 2** |
+| `EXTRA_THERM4` | – | Unused |
 | Pressure `U14` (I2C0) / `U17` (I2C1) | – | **Pressure 0** (after the solenoid) / **Pressure 1** |
 
 ---
@@ -89,8 +91,8 @@ Channels are numbered 0–5 in firmware and CAN. There are six heater power stag
 | 1 | `nozzle` | Nozzle | `U20` | `U12` | `NOZZLE_THERM` (1) | |
 | 2 | `extra1` | **Tank heater** | `U22` | `U15` | Tank thermistor 1 (2) | The tank heater has **two thermistors**: tank thermistor 1 (2) and 2 (3). It regulates on the hotter of the two (7.1.4) |
 | 3 | `extra2` | **No heater load fitted** (its power stage `U19` / monitor `U10` exist but are not used for a heater) | `U19` | `U10` | Tank thermistor 2 (3) | Only the thermistor input is used: it is the tank heater's second sensor |
-| 4 | `extra3` | **Air Heater 1** | `U21` | `U13` | none yet (4) | No thermistor connected yet, so **no over-temperature protection** on this channel |
-| 5 | `extra4` | **Air Heater 2** | `U23` | `U16` | none yet (5) | As Air Heater 1; which of the two is "1" or "2" is arbitrary |
+| 4 | `extra3` | **Air Heater 1** | `U21` | `U13` | air heater thermistor (4) | Air Heater 1 and 2 share the air heater thermistor |
+| 5 | `extra4` | **Air Heater 2** | `U23` | `U16` | air heater thermistor (4) | Uses the same thermistor as Air Heater 1; which of the two is "1" or "2" is arbitrary. `EXTRA_THERM4` (5) is unused |
 
 ---
 
@@ -255,8 +257,8 @@ Device: `ADS7828EB/250` (`U11`). Validation code: A.2.
 | 1 | `100` | `0xC4` | `NOZZLE_THERM` |
 | 2 | `001` | `0x94` | tank thermistor 1 (`EXTRA_THERM1`) |
 | 3 | `101` | `0xD4` | tank thermistor 2 (`EXTRA_THERM2`) |
-| 4 | `010` | `0xA4` | `EXTRA_THERM3` (Air Heater 1; none fitted yet) |
-| 5 | `110` | `0xE4` | `EXTRA_THERM4` (Air Heater 2; none fitted yet) |
+| 4 | `010` | `0xA4` | `EXTRA_THERM3` (air heater thermistor) |
+| 5 | `110` | `0xE4` | `EXTRA_THERM4` (unused) |
 | 6 | `011` | `0xB4` | `FUSE_IMON` |
 | 7 | `111` | `0xF4` | `FUSE_TEMP` |
 

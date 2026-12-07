@@ -28,8 +28,8 @@ Source: `hardware/NebulizerV1.NET` (schematic netlist). "Goes to" uses the inten
 | 3 | `NOZZLE_THERM` | Nozzle thermistor |
 | 5 | `EXTRA_THERM1` | Tank thermistor 1 |
 | 7 | `EXTRA_THERM2` | Tank thermistor 2 |
-| 9 | `EXTRA_THERM3` | Air Heater 1 (no thermistor fitted yet) |
-| 11 | `EXTRA_THERM4` | Air Heater 2 (no thermistor fitted yet) |
+| 9 | `EXTRA_THERM3` | Air heater thermistor (for Air Heater 1 and 2) |
+| 11 | `EXTRA_THERM4` | Unused |
 
 ## J4 — solenoid
 | Pin | Net |

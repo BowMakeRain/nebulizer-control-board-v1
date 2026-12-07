@@ -662,7 +662,7 @@ if (serverMode) {
 $('demo').onclick = e => { e.preventDefault(); if (demo) { clearInterval(demo.timer); demo = null; $('demo').textContent = 'demo'; return; } startDemo(); $('demo').textContent = 'stop'; };
 function startDemo() {
   const S = {t: 0, inhibit: 0, sol: 0, armed: false, log: false, rows: 0,
-    H: HT.map((h, i) => ({k: h.k, mode: 0, trip: 0, sp: 40, man: 0, kp: 3, ki: 0.3, kd: 0, md: 30, mt: 100, hz: 200, duty: 0, T: 24 + i * .3, iT: 0, dF: 0, lT: 24, p: 0, i: 0, d: 0}))};
+    H: HT.map((h, i) => ({k: h.k, mode: 0, trip: 0, sp: 40, man: 0, kp: 3, ki: 0.3, kd: 0, md: 30, mt: 100, hz: 100, duty: 0, T: 24 + i * .3, iT: 0, dF: 0, lT: 24, p: 0, i: 0, d: 0}))};
   demo = {S}; hist = []; lastRx = Date.now();
   const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
   demo.cmd = c => {

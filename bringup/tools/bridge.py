@@ -18,6 +18,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--port", required=True); ap.add_argument("--baud", type=int, default=115200)
 ap.add_argument("--html", required=True); ap.add_argument("--http", type=int, default=8000)
 ap.add_argument("--logdir", default="logs")
+ap.add_argument("--json-ms", type=int, default=100, help="decoded-telemetry stream period requested from the CAN host (ms)")
 ap.add_argument("--cfgfile", default=None, help="JSON file for saved GUI configs (default: configs.json next to --html)")
 ap.add_argument("--can", action="store_true", help="port is the Feather CAN bridge: show the Nebulizer telemetry received over CAN")
 a = ap.parse_args()
@@ -25,9 +26,13 @@ CFG = a.cfgfile or os.path.join(os.path.dirname(os.path.abspath(a.html)), "confi
 
 N = r"-?[0-9]+(?:\.[0-9]+)?"
 CMD_RE = re.compile(
-    r"^(PING|OFF|CA|FUSE,[012]|H,[0-5],[01]|M,[0-5],[0-2]|C,[0-5]|TH,{n},{n}|[DSF],[0-5],{n}|"
+    r"^(PING|OFF|CA|RATE,[0-9]{{1,4}}|FUSE,[012]|H,[0-5],[01]|M,[0-5],[0-2]|C,[0-5]|TH,{n},{n}|[DSF],[0-5],{n}|"
     r"CT,[0-9]{{1,4}}|I2C,[0-9]{{2,4}}|TR,[0-9]{{1,4}}|SOL,[01]|MR,[01]|MP,[01]|ME,[0-2]|MD,[01]|ML,[0-2]|MS,{n}|MA,{n}|MC|G,[0-5],{n},{n},{n}|X,[0-5],{n},{n}|CAN,[0-9]{{1,4}}(?:,[0-2])?|CANT,[0-9A-Fa-f]{{1,3}},[0-9A-Fa-f]{{0,16}})$".format(n=N))
 BRIDGE_RE = re.compile(r"^(ARM,[01]|LOG,start|LOG,stop)$")
+# PDB CAN test firmware commands (PdbCanTest): forwarded as-is, their text output is kept for the GUI (/testlog)
+PDBTEST_RE = re.compile(r"^(PDB|PL,[1-4],[01],[01]|PLOFF|TEST|DEADMAN|SOAK,[0-9]{1,5}|BUS|STAT|RATES|INFO)$")
+testlog = {"seq": 0, "lines": []}
+pdb_latest = {"m": None}
 
 ser = None
 state = {"armed": False}
@@ -99,7 +104,7 @@ def can_to_board(c):
     htr = []
     for i, h in enumerate(c["h"]):
         sh = SHADOW.get(i, {})
-        htr.append({"k": HKEYS[i], "mode": h[0], "trip": h[2], "duty_pct": V(h[5], 0), "freq_hz": sh.get("hz", 200), "sp_c": V(h[4], 40), "man_pct": sh.get("man", 0),
+        htr.append({"k": HKEYS[i], "mode": h[0], "trip": h[2], "duty_pct": V(h[5], 0), "freq_hz": sh.get("hz", 100), "sp_c": V(h[4], 40), "man_pct": sh.get("man", 0),
                     "kp": sh.get("kp", 3), "ki": sh.get("ki", 0.3), "kd": sh.get("kd", 0), "maxduty_pct": sh.get("md", 30), "maxT_c": sh.get("mt", 100),
                     "adc_raw": -1, "T_ok": 1 if h[1] else 0, "T_c": h[3], "R_ohm": None, "pid_p": 0, "pid_i": 0, "pid_d": 0})
     mf = c["m"][4]
@@ -172,6 +177,15 @@ def flatten(m):
     for k, v in m.get("gpio", []): row["gpio." + k] = v
     for k, v in m.get("sys", {}).items(): row["sys." + k] = v
     row["i2c.unexpected"] = ";".join(f"{b}:0x{ad:02X}" for b, ad in m.get("unexpected", []))
+    pd_ = m.get("pdb") or {}                                  # PDB test firmware sensors (empty when the host is a Feather)
+    for i, nm in enumerate(("ips1", "ips2", "ips3", "ips4", "5v_jetson", "5v_periph", "5v_radio")):
+        x = (pd_.get("ina") or [None] * 7)[i] or [None] * 5
+        row[f"pdb.{nm}_V"], row[f"pdb.{nm}_A"], row[f"pdb.{nm}_dieC"] = x[1], x[2], x[3]
+    for i in range(4): row[f"pdb.payload{i + 1}_A"] = (pd_.get("plI") or [None] * 4)[i]
+    for i in range(4): row[f"pdb.payload{i + 1}_5v_vbat"] = f"{(pd_.get('rail5v') or [None] * 4)[i]}/{(pd_.get('railvb') or [None] * 4)[i]}"
+    for i, nm in enumerate("AB"):
+        b = (pd_.get("bat") or [None, None])[i] or [None] * 3
+        row[f"pdb.battery{nm}_V"], row[f"pdb.battery{nm}_A"], row[f"pdb.battery{nm}_C"] = b
     row["i2c.stuck"] = ";".join(str(int(x)) for x in m.get("stuck", []))
     return row
 
@@ -184,7 +198,7 @@ def reader():
             s.dtr = bool(a.can); s.rts = False; s.open()  # do not reset chip on open
             latest["connected"] = True; ser = s
             print("serial connected", a.port, flush=True)
-            if a.can: s.write(b"JSON,100\n")
+            if a.can: s.write(f"JSON,{a.json_ms}\n".encode())
             buf = b""
             while True:
                 buf += s.read(s.in_waiting or 1)
@@ -192,7 +206,10 @@ def reader():
                     line, buf = buf.split(b"\n", 1)
                     line = line.decode(errors="replace").strip()
                     if not line.startswith("{"):
-                        if line: print("board:", line, flush=True)
+                        if line:
+                            print("board:", line, flush=True)
+                            if not re.match(r"^ACK op=0x[0-9A-F]+ ok$", line):    # routine ack of every PING/command: not test output
+                                testlog["seq"] += 1; testlog["lines"].append(line); del testlog["lines"][:-400]
                         if "waiting for download" in line:     # chip fell into the ROM bootloader (GPIO0 low at reset)
                             print("board is in download mode: resetting it", flush=True)
                             try: s.close()
@@ -205,6 +222,7 @@ def reader():
                     try: m = json.loads(line)
                     except ValueError: continue
                     if a.can:
+                        if m.get("pdb") == 1: pdb_latest["m"] = m; continue          # PDB sensor line from PdbCanTest
                         if m.get("can") != 1: continue
                         try: m = can_to_board(m)
                         except Exception as e: print("can decode error:", e, flush=True); continue
@@ -217,6 +235,7 @@ def reader():
                     if logger.on:
                         try: logger.write(flatten(m))
                         except Exception as e: print("log error:", e, flush=True)
+                    if a.can and pdb_latest["m"] is not None: m["pdb"] = pdb_latest["m"]
                     m["_host"] = {"armed": state["armed"], "log": logger.info()}
                     out = json.dumps(m, separators=(",", ":"))
                     latest["line"], latest["ts"] = out, time.time()
@@ -232,7 +251,7 @@ def keepalive():
     while True:
         time.sleep(1)
         if a.can and ser is not None and time.time() - latest["ts"] > 2:      # (re)ask the Feather for the decoded stream
-            try: ser.write(b"JSON,100\n")
+            try: ser.write(f"JSON,{a.json_ms}\n".encode())
             except Exception: pass
         with lock: viewers = len(subs)
         try: motor_run = (json.loads(latest["line"]).get("mot") or {}).get("target_hz", 0) > 0   # a running motor also needs the keepalive (else the 3 s dead-man stops it)
@@ -273,7 +292,7 @@ class H(BaseHTTPRequestHandler):
             if cmd.startswith("ARM"): state["armed"] = cmd.endswith("1")
             elif cmd == "LOG,start": logger.start()
             else: logger.stop()
-        elif ok and CMD_RE.match(cmd):
+        elif ok and (CMD_RE.match(cmd) or (a.can and PDBTEST_RE.match(cmd))):
             if ser is None: code = 503
             else:
                 try: ser.write((cmd + "\n").encode()); code = 200; shadow_track(cmd)
@@ -300,6 +319,9 @@ class H(BaseHTTPRequestHandler):
                 with lock: subs.remove(q)
         elif self.path == "/configs":
             body = open(CFG, "rb").read() if os.path.exists(CFG) else b'{"configs":{},"auto":null}'
+            self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(body)
+        elif self.path == "/testlog":
+            body = json.dumps(testlog).encode()
             self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(body)
         elif self.path == "/latest":
             body = json.dumps({"connected": latest["connected"],

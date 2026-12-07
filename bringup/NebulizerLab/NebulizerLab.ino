@@ -91,7 +91,7 @@ struct Heater {
   uint8_t mode = 0;          // 0 off, 1 manual, 2 pid
   uint8_t trip = 0;          // 0 none, 1 over-temp, 2 sensor fault (pid), 3 lost host (dead-man)
   float sp = 40, kp = 3, ki = 0.3f, kd = 0, man = 0, maxDuty = 30, maxT = 100;
-  uint32_t freq = 200;
+  uint32_t freq = 100;
   float duty = 0;            // applied duty, %
   float T = NAN, R = NAN; int raw = -1; bool tok = false, tvalid = false;
   float iTerm = 0, dFilt = 0, lastT = 0, p = 0, i = 0, d = 0;

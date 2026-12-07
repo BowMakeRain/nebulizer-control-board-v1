@@ -1,6 +1,6 @@
 # Nebulizer CAN protocol v1
 
-11-bit standard IDs, 500 kbit/s, little-endian. Definitions: `NebCanProto.h` (identical copies in `NebulizerLab/` and `FeatherCanBridge/`).
+11-bit standard IDs, 1 Mbit/s (was 50 kbit/s during bring-up; both ends must match: CAN_KBPS in NebCanProto.h), little-endian. Definitions: `NebCanProto.h` (identical copies in `NebulizerLab/`, `FeatherCanBridge/` and `PdbCanTest/`).
 The board runs USB and CAN at the same time. **USB has priority**: while a USB host has sent anything in the last 3 s, CAN control
 commands are acked `BUSY (4)` (except `OFF`, always honoured, and `PING`, acked but it doesn't extend the dead-man). When USB goes quiet,
 CAN takes over automatically. Telemetry goes out on both links all the time. The 3 s dead-man applies to whichever link is in control.

@@ -1,15 +1,14 @@
 // Nebulizer board CAN protocol v1  (see CAN_PROTOCOL.md).
-// 11-bit standard IDs, 500 kbit/s, all multi-byte fields little-endian.
-// Canonical copy lives in bringup/; identical copies sit in NebulizerLab/ and FeatherCanBridge/ (keep them in sync).
+// 11-bit standard IDs, 1 Mbit/s, all multi-byte fields little-endian.
+// Canonical copy lives in bringup/; identical copies sit in NebulizerLab/, FeatherCanBridge/ and PdbCanTest/ (keep them in sync).
 #pragma once
 #include <stdint.h>
 #include <string.h>
 
 namespace nc {
 static const uint8_t PROTO_VER = 1;
-// Bus speed shared by the board and the Feather (compile-time; both must match). Slow on purpose while the wiring is poor.
-// 50 kbit/s is the slowest rate both the ESP32 TWAI and the MCP2515 (16 MHz) can do from their standard tables.
-static const int CAN_KBPS = 50;
+// Bus speed shared by the board and the host (PDB test firmware or Feather); compile-time, both must match. 1 Mbit/s = the PDB firmware speed.
+static const int CAN_KBPS = 1000;
 static const int DEFAULT_PERIOD_MS = CAN_KBPS >= 250 ? 100 : 250;   // telemetry period: 19 frames per period must fit the bus (~25 % load)
 static const int NHEAT = 6;
 
